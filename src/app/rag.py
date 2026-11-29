@@ -8,7 +8,7 @@ from langgraph.graph import StateGraph,START,END
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 from typing import List,TypedDict
-from langfuse import get_client
+from langfuse import get_client,propagate_attributes
 from src.app.ingestion import retreiver
 from src.config.config import params
 from src.app.guard_rails import validate_input,validate_retreiver,validate_response,topics
@@ -95,109 +95,138 @@ def f_generate(state:RagState):
 ## Guardrailnodes
 
 def inputguardrailnode(state:RagState):
+
     query = state['query']
 
-    try:
-        outcome = asyncio.run(validate_input(query))
-    except Exception as e:
-        result = {
-            "guardrails_status":"exception",
-            "guardrails_stage":"input",
-            "guardrail_msg":str(e)
-        }
-        logger.error(f"query failed at input guardrails:{e}")
-        return result
+    with langfuse.start_as_current_observation(
+        name='input-guardrail',
+        as_type='guardrail',
+        input=query
+    ) as obs:
+        try:
+            outcome = asyncio.run(validate_input(query))
+        except Exception as e:
+            result = {
+                "guardrails_status":"exception",
+                "guardrails_stage":"input",
+                "guardrail_msg":str(e)
+            }
+            obs.update(output=result,level='ERROR',status_message=str(e))
+            logger.error(f"query failed at input guardrails:{e}")
 
-    if not outcome.validation_passed:
-        result = {
-            "guardrails_status":"refrain",
-            "guardrails_stage":"input",
-            "guardrail_msg":outcome.error or "Input Validation Failed"
-        }
-        logger.error(f"input guardrails result:{result}")
-        return result
+            return result
 
-    result = {
-            "query":outcome.validated_output or query,
-            "guardrails_status":"ok",
-            "guardrails_stage":"input",
-            "guardrail_msg":""
-        }
-    logger.info("Input Query Passed Validatin")
-    return result
+        if not outcome.validation_passed:
+            result = {
+                "guardrails_status":"refrain",
+                "guardrails_stage":"input",
+                "guardrail_msg":outcome.error or "Input Validation Failed"
+            }
+            obs.update(output=result,level='ERROR',status_message=result['guardrail_msg'])
+            logger.error(f"input guardrails result:{result}")
+            return result
+
+        result = {
+                "query":outcome.validated_output or query,
+                "guardrails_status":"ok",
+                "guardrails_stage":"input",
+                "guardrail_msg":""
+            }
+        obs.update(output=result)
+        logger.info("Input Query Passed Validatin")
+
+        return result
 
 def retreivarguardrailnode(state:RagState):
     context = state['context']
 
-    if not context.strip():
-        result = {
-            "guardrails_status": "refrain",
-            "guardrails_stage": "retreiver",
-            "guardrail_msg": "No relevant documents were retrieved.",
-        }
-        return result
+    with langfuse.start_as_current_observation(
+        name='retriever-guardrail',
+        as_type='guardrail',
+        input=context
+    ) as obs:
 
-    try:
-        outcome = asyncio.run(validate_retreiver(context))
-    except Exception as e:
-        result = {
-            "guardrails_status":"exception",
-            "guardrails_stage":"retreiver",
-            "guardrail_msg":str(e)
-        }
-        logger.error(f"failed at retreivar guardrails:{e}")
-        return result
+        if not context.strip():
+            result = {
+                "guardrails_status": "refrain",
+                "guardrails_stage": "retreiver",
+                "guardrail_msg": "No relevant documents were retrieved.",
+            }
+            obs.update(output=result,status_message=result["guardrail_msg"])
+            return result
 
-    if not outcome.validation_passed:
-        result = {
-            "guardrails_status":"refrain",
-            "guardrails_stage":"retreiver",
-            "guardrail_msg":outcome.error or "retreiver validation failed"
-        }
-        logger.error(f"failed at retreivar guardrails:{result}")
-        return result
+        try:
+            outcome = asyncio.run(validate_retreiver(context))
+        except Exception as e:
+            result = {
+                "guardrails_status":"exception",
+                "guardrails_stage":"retreiver",
+                "guardrail_msg":str(e)
+            }
+            obs.update(output=result,status_message=str(e))
+            logger.error(f"failed at retreivar guardrails:{e}")
+            return result
 
-    result = {
-            "context":outcome.validated_output or context,
-            "guardrails_status":"ok",
-            "guardrails_stage":"retreiver",
-            "guardrail_msg":""
-        }
-    logger.info("retreivar guard rails step passed")
-    return result
+        if not outcome.validation_passed:
+            result = {
+                "guardrails_status":"refrain",
+                "guardrails_stage":"retreiver",
+                "guardrail_msg":outcome.error or "retreiver validation failed"
+            }
+            obs.update(output=result,status_message=result["guardrail_msg"])
+            logger.error(f"failed at retreivar guardrails:{result}")
+            return result
+
+        result = {
+                "context":outcome.validated_output or context,
+                "guardrails_status":"ok",
+                "guardrails_stage":"retreiver",
+                "guardrail_msg":""
+            }
+        obs.update(output=result)
+        logger.info("retreivar guard rails step passed")
+        return result
 
 def outputguardrailnode(state:RagState):
     response = state['response']
     query = state['query']
+    with langfuse.start_as_current_observation(
+        name='output-guardrail',
+        as_type='guardrail',
+        input={'query':query,'response':response}
+    ) as obs:
 
-    try:
-        outcome = asyncio.run(validate_response(query=query,response=response))
-    except Exception as e:
+        try:
+            outcome = asyncio.run(validate_response(query=query,response=response))
+        except Exception as e:
+            result = {
+                "guardrails_status":"exception",
+                "guardrails_stage":"output",
+                "guardrail_msg":str(e)
+            }
+            obs.update(output=result,status_message=str(e))
+            logger.error(f"failed at output guardrails:{e}")
+            return result
+
+        if not outcome.validation_passed:
+            result = {
+                "guardrails_status":"refrain",
+                "guardrails_stage":"output",
+                "guardrail_msg":outcome.error or "response validation failed"
+            }
+            obs.update(output=result,status_message=result["guardrail_msg"])
+            logger.error(f"failed at output guardrails:{result}")
+            return result
+
         result = {
-            "guardrails_status":"exception",
-            "guardrails_stage":"output",
-            "guardrail_msg":str(e)
-        }
-        logger.error(f"failed at output guardrails:{e}")
+                "response":outcome.validated_output or response,
+                "guardrails_status":"ok",
+                "guardrails_stage":"output",
+                "guardrail_msg":""
+            }
+        obs.update(output=result)
+        logger.info("Output guardrails passed.")
         return result
-
-    if not outcome.validation_passed:
-        result = {
-            "guardrails_status":"refrain",
-            "guardrails_stage":"output",
-            "guardrail_msg":outcome.error or "response validation failed"
-        }
-        logger.error(f"failed at output guardrails:{result}")
-        return result
-
-    result = {
-            "response":outcome.validated_output or response,
-            "guardrails_status":"ok",
-            "guardrails_stage":"output",
-            "guardrail_msg":""
-        }
-    logger.info("Output guardrails passed.")
-    return result
 
 def critical_msg_node(state:RagState):
     return {
