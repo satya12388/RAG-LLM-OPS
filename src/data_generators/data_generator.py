@@ -26,7 +26,7 @@ def golden_data_generator():
 
         document_paths = [
             doc.as_posix()
-            for doc in path.rglob("*.mdx")
+            for doc in path.rglob("*.md")
             if doc.is_file()
         ]
 
